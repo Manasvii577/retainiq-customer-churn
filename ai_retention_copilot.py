@@ -1,0 +1,170 @@
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / "data" / "processed" / "retainiq_cleaned.csv"
+OUT_PATH = BASE_DIR / "reports" / "ai_retention_recommendations.csv"
+
+df = pd.read_csv(DATA_PATH)
+
+target_col = "Churn"
+y = (df[target_col].astype(str).str.strip().isin(["Yes", "1", "True"])).astype(int)
+
+drop_cols = [c for c in ["Churn", "customerID", "customer_id"] if c in df.columns]
+X = df.drop(columns=drop_cols).copy()
+
+# Convert numeric-looking columns cleanly where appropriate
+for col in X.columns:
+    if X[col].dtype == "object":
+        converted = pd.to_numeric(X[col], errors="coerce")
+        if converted.notna().mean() > 0.85:
+            X[col] = converted
+
+num_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+cat_cols = [c for c in X.columns if c not in num_cols]
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        (
+            "num",
+            Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ]),
+            num_cols,
+        ),
+        (
+            "cat",
+            Pipeline([
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+            ]),
+            cat_cols,
+        ),
+    ]
+)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+model = RandomForestClassifier(
+    n_estimators=250,
+    max_depth=10,
+    min_samples_leaf=10,
+    class_weight="balanced",
+    random_state=42,
+    n_jobs=-1,
+)
+
+pipe = Pipeline([("prep", preprocessor), ("clf", model)])
+pipe.fit(X_train, y_train)
+
+test_probs = pipe.predict_proba(X_test)[:, 1]
+test_preds = (test_probs >= 0.50).astype(int)
+
+roc_auc = roc_auc_score(y_test, test_probs)
+recall = recall_score(y_test, test_preds)
+print(f"Model ROC-AUC: {roc_auc:.4f} | Recall (@0.50): {recall:.4f}")
+
+# Score full dataset
+full_probs = pipe.predict_proba(X)[:, 1]
+X_proc = pipe.named_steps["prep"].transform(X)
+feat_names = pipe.named_steps["prep"].get_feature_names_out()
+
+# Feature-level standardized risk impact (deviation from mean * feature importance)
+importances = pipe.named_steps["clf"].feature_importances_
+feat_means = np.mean(X_proc, axis=0)
+feat_stds = np.std(X_proc, axis=0) + 1e-9
+z_scores = (X_proc - feat_means) / feat_stds
+driver_scores = z_scores * importances  # positive => pushes risk up
+
+top_reasons = []
+for row_scores in driver_scores:
+    top_idx = np.argsort(row_scores)[::-1][:3]
+    reasons = [
+        feat_names[i]
+        .replace("num__", "")
+        .replace("cat__", "")
+        for i in top_idx
+        if row_scores[i] > 0
+    ]
+    top_reasons.append(" | ".join(reasons) if reasons else "Baseline risk profile")
+
+monthly_rev = (
+    pd.to_numeric(df["MonthlyCharges"], errors="coerce").fillna(65.0)
+    if "MonthlyCharges" in df.columns
+    else pd.Series(65.0, index=df.index)
+)
+tenure_val = (
+    pd.to_numeric(df["tenure"], errors="coerce").fillna(12.0)
+    if "tenure" in df.columns
+    else pd.Series(12.0, index=df.index)
+)
+
+# Prescriptive ROI Offer Selector (modeled 6-month retained value vs. offer cost)
+horizon_months = 6.0
+expected_saved_rev = full_probs * monthly_rev * horizon_months
+
+offers = []
+net_rois = []
+
+for prob, m_rev, ten, saved_rev, reason_str in zip(
+    full_probs, monthly_rev, tenure_val, expected_saved_rev, top_reasons
+):
+    if prob < 0.40:
+        offers.append("No Offer (Low Risk)")
+        net_rois.append(0.0)
+        continue
+
+    r_low = reason_str.lower()
+    if "contract_month-to-month" in r_low or ten <= 12:
+        action = "12-Mo Annual Plan + 1st Month 15% Credit"
+        offer_cost = 0.15 * m_rev
+        lift_capture = 0.35
+    elif "techsupport_no" in r_low or "onlinesecurity_no" in r_low:
+        action = "Free 60-Day Tech & Security Support Bundle"
+        offer_cost = 0.08 * m_rev
+        lift_capture = 0.30
+    elif m_rev >= 75:
+        action = "Priority Care + $10/mo Loyalty Rebate (3 mos)"
+        offer_cost = 30.0
+        lift_capture = 0.32
+    else:
+        action = "Light Check-In + $5 Billing Credit"
+        offer_cost = 5.0
+        lift_capture = 0.22
+
+    net_gain = (saved_rev * lift_capture) - offer_cost
+    if net_gain > 0:
+        offers.append(action)
+        net_rois.append(round(float(net_gain), 2))
+    else:
+        offers.append("Skip Discount (Negative Net ROI)")
+        net_rois.append(round(float(net_gain), 2))
+
+OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+out_df = pd.DataFrame({
+    "customer_id": df["customerID"] if "customerID" in df.columns else np.arange(1, len(df) + 1),
+    "churn_prob": np.round(full_probs, 4),
+    "risk_tier": np.where(full_probs >= 0.70, "High", np.where(full_probs >= 0.40, "Medium", "Low")),
+    "top_churn_drivers": top_reasons,
+    "expected_6m_revenue_at_risk": np.round(expected_saved_rev, 2),
+    "recommended_retention_action": offers,
+    "est_net_retention_gain_usd": net_rois,
+})
+out_df.to_csv(OUT_PATH, index=False)
+
+actionable = out_df[out_df["est_net_retention_gain_usd"] > 0]
+print(f"Saved {len(out_df)} scored customers to: {OUT_PATH}")
+print(f"Positive-ROI actionable customers: {len(actionable)} | Est. Net Gain: ${actionable['est_net_retention_gain_usd'].sum():,.2f}")
+print("\nTop 5 High-Risk Prescriptive Recommendations:")
+print(out_df.sort_values("churn_prob", ascending=False).head(5).to_string(index=False))
