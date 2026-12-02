@@ -1,24 +1,28 @@
 from pathlib import Path
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import shap
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_PATH = BASE_DIR / "data" / "processed" / "retainiq_cleaned.csv"
-OUT_PATH = BASE_DIR / "reports" / "ai_retention_recommendations.csv"
+REPORTS_DIR = BASE_DIR / "reports"
+OUT_CSV = REPORTS_DIR / "ai_retention_recommendations.csv"
 
+REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 df = pd.read_csv(DATA_PATH)
 
 target_col = "Churn"
 y = (df[target_col].astype(str).str.strip().isin(["Yes", "1", "True"])).astype(int)
 
-# Strictly drop target, IDs, and any pre-scored / derived columns to prevent data leakage
+# Strictly drop target, IDs, and any pre-scored / derived columns to prevent leakage
 leakage_or_id_cols = [
     c for c in df.columns
     if c in ["Churn", "customerID", "customer_id", "ML_Churn_Prob", "Risk_Segment", "Retention_Action"]
@@ -80,35 +84,45 @@ roc_auc = roc_auc_score(y_test, test_probs)
 print(f"\nLeakage-Free Model ROC-AUC: {roc_auc:.4f}")
 print(f"Dropped columns ({len(leakage_or_id_cols)}): {leakage_or_id_cols}")
 
-print("\n--- Threshold Trade-Off Validation (Test Set) ---")
+print("\n--- Threshold Trade-Off & Confusion Matrix (Test Set, n=1,409) ---")
 for thresh in [0.40, 0.50, 0.60]:
     preds = (test_probs >= thresh).astype(int)
     prec = precision_score(y_test, preds, zero_division=0)
     rec = recall_score(y_test, preds, zero_division=0)
     f1 = f1_score(y_test, preds, zero_division=0)
-    print(f"Threshold {thresh:.2f} -> Precision: {prec:.4f} | Recall: {rec:.4f} | F1: {f1:.4f}")
+    tn, fp, fn, tp = confusion_matrix(y_test, preds).ravel()
+    print(
+        f"Thresh {thresh:.2f} -> Precision: {prec:.4f} | Recall: {rec:.4f} | F1: {f1:.4f} "
+        f"| TP:{tp} FP:{fp} TN:{tn} FN:{fn}"
+    )
 
-# Score full dataset cleanly
-full_probs = pipe.predict_proba(X)[:, 1]
+# True Local Attribution via SHAP TreeExplainer
 X_proc = pipe.named_steps["prep"].transform(X)
-feat_names = pipe.named_steps["prep"].get_feature_names_out()
+feat_names = [
+    f.replace("num__", "").replace("cat__", "")
+    for f in pipe.named_steps["prep"].get_feature_names_out()
+]
 
-importances = pipe.named_steps["clf"].feature_importances_
-feat_means = np.mean(X_proc, axis=0)
-feat_stds = np.std(X_proc, axis=0) + 1e-9
-z_scores = (X_proc - feat_means) / feat_stds
-driver_scores = z_scores * importances
+explainer = shap.TreeExplainer(pipe.named_steps["clf"])
+shap_raw = explainer.shap_values(X_proc)
+if isinstance(shap_raw, list):
+    shap_pos = np.asarray(shap_raw[1])
+elif getattr(shap_raw, "ndim", 0) == 3:
+    shap_pos = np.asarray(shap_raw[:, :, 1])
+else:
+    shap_pos = np.asarray(shap_raw)
 
 top_reasons = []
-for row_scores in driver_scores:
-    top_idx = np.argsort(row_scores)[::-1][:3]
+for row_shap in shap_pos:
+    top_idx = np.argsort(row_shap)[::-1][:3]
     reasons = [
-        feat_names[i].replace("num__", "").replace("cat__", "")
+        f"{feat_names[i]} (+{row_shap[i]:.3f})"
         for i in top_idx
-        if row_scores[i] > 0
+        if row_shap[i] > 0
     ]
     top_reasons.append(" | ".join(reasons) if reasons else "Baseline risk profile")
 
+full_probs = pipe.predict_proba(X)[:, 1]
 monthly_rev = (
     pd.to_numeric(df["MonthlyCharges"], errors="coerce").fillna(65.0)
     if "MonthlyCharges" in df.columns
@@ -122,6 +136,7 @@ tenure_val = (
 
 horizon_months = 6.0
 expected_6m_risk = full_probs * monthly_rev * horizon_months
+
 
 def evaluate_roi_policy(lift_multiplier: float = 1.0):
     offers = []
@@ -162,19 +177,19 @@ def evaluate_roi_policy(lift_multiplier: float = 1.0):
             net_rois.append(round(float(net_gain), 2))
     return offers, net_rois
 
+
 base_offers, base_rois = evaluate_roi_policy(1.0)
 
-OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
 out_df = pd.DataFrame({
     "customer_id": df["customerID"] if "customerID" in df.columns else np.arange(1, len(df) + 1),
     "churn_prob": np.round(full_probs, 4),
     "risk_tier": np.where(full_probs >= 0.70, "High", np.where(full_probs >= 0.40, "Medium", "Low")),
-    "top_churn_drivers": top_reasons,
+    "top_shap_churn_drivers": top_reasons,
     "expected_6m_revenue_at_risk": np.round(expected_6m_risk, 2),
     "recommended_retention_action": base_offers,
     "est_net_retention_gain_usd": base_rois,
 })
-out_df.to_csv(OUT_PATH, index=False)
+out_df.to_csv(OUT_CSV, index=False)
 
 print("\n--- ROI Sensitivity Analysis (6-Month Horizon) ---")
 for label, mult in [("Conservative (0.5x lift)", 0.5), ("Base Case (1.0x lift)", 1.0), ("Optimistic (1.25x lift)", 1.25)]:
@@ -182,5 +197,32 @@ for label, mult in [("Conservative (0.5x lift)", 0.5), ("Base Case (1.0x lift)",
     pos_rois = [r for r in rois if r > 0]
     print(f"{label:26s} -> Actionable Customers: {len(pos_rois):4d} | Est. Net Gain: ${sum(pos_rois):,.2f}")
 
-print("\nTop 5 High-Risk Prescriptive Recommendations (Leakage-Free):")
+# Chart 1: Top 10 Global Mean |SHAP| Churn Drivers
+mean_abs_shap = np.mean(np.abs(shap_pos), axis=0)
+top10_idx = np.argsort(mean_abs_shap)[-10:]
+plt.figure(figsize=(9, 4.8))
+plt.barh([feat_names[i] for i in top10_idx], mean_abs_shap[top10_idx], color="#2e86de")
+plt.xlabel("Mean |SHAP Value| (Impact on Churn Log-Odds)")
+plt.title("Top 10 Global Churn Drivers (SHAP TreeExplainer)")
+plt.tight_layout()
+plt.savefig(REPORTS_DIR / "shap_churn_drivers.png", dpi=150)
+plt.close()
+
+# Chart 2: Retention Offer Cohort & Net Gain Breakdown
+offer_summary = (
+    out_df[out_df["est_net_retention_gain_usd"] > 0]
+    .groupby("recommended_retention_action")["est_net_retention_gain_usd"]
+    .agg(customers="count", net_gain_usd="sum")
+    .sort_values("net_gain_usd", ascending=True)
+)
+plt.figure(figsize=(9.5, 4.5))
+plt.barh(offer_summary.index, offer_summary["net_gain_usd"], color="#10ac84")
+plt.xlabel("Modeled 6-Month Net Retention Gain ($ USD)")
+plt.title("Positive-ROI Retention Actions Breakdown (Base Case)")
+plt.tight_layout()
+plt.savefig(REPORTS_DIR / "roi_offer_breakdown.png", dpi=150)
+plt.close()
+
+print("\nSaved charts: reports/shap_churn_drivers.png, reports/roi_offer_breakdown.png")
+print("\nTop 5 High-Risk Prescriptive Recommendations (True SHAP):")
 print(out_df.sort_values("churn_prob", ascending=False).head(5).to_string(index=False))
