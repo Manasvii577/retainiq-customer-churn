@@ -49,3 +49,4 @@ Run from the project root directory:
 
 ```bash
 py python/ai_retention_copilot.py
+![RetainIQ Power BI Dashboard](reports/powerbi_dashboard.png)
